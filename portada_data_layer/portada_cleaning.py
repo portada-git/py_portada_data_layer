@@ -29,8 +29,8 @@ FLATTEN_STRINGS_TO = "aaaaaaeeeeiiiiooooouuuuyycn"
 
 
 @registry_to_portada_builder
-@enable_storage_log_for_class
-@enable_field_lineage_log_for_class
+# @enable_storage_log_for_class
+# @enable_field_lineage_log_for_class
 class PortadaCleaning(DeltaDataLayer):
     HISTORY_FIELD = "history"
     HISTORY_SEQUENCE_FIELD = "history_sequence"
@@ -40,6 +40,29 @@ class PortadaCleaning(DeltaDataLayer):
         StructField("operations", ArrayType(StringType()), True),
     ])
     HISTORY_MAP_TYPE = MapType(StringType(), HISTORY_ENTRY_STRUCT, True)
+    HISTORY_SEQUENCE_STAGES = (
+        "fixed_extraction",
+        "fixed",
+        "cleaned",
+        "normalized",
+    )
+    HISTORY_SEQUENCE_TYPE = StructType([
+        StructField("fixed_extraction", ArrayType(StringType()), True),
+        StructField("fixed", ArrayType(StringType()), True),
+        StructField("cleaned", ArrayType(StringType()), True),
+        StructField("normalized", ArrayType(StringType()), True),
+    ])
+    # process key -> history_sequence stage
+    HISTORY_PROCESS_STAGE = {
+        "extraction": "fixed_extraction",
+        "boat_fact_model": "fixed_extraction",
+        "fix_extraction_inconsistencies": "fixed_extraction",
+        "fill_gaps": "fixed",
+        "fixing": "fixed",
+        "calculation": "fixed",
+        "cleaned": "cleaned",
+        "normalized": "normalized",
+    }
 
     def __init__(self, builder=None, cfg_json: dict = None):
         super().__init__(builder=builder, cfg_json=cfg_json)
@@ -81,6 +104,40 @@ class PortadaCleaning(DeltaDataLayer):
             return df
         return df.withColumns(mapping)
 
+    @classmethod
+    def _empty_history_sequence(cls) -> F.Column:
+        """Struct of four empty process-key arrays (fixed_extraction/fixed/cleaned/normalized)."""
+        empty = F.array().cast(ArrayType(StringType()))
+        return F.struct(
+            empty.alias("fixed_extraction"),
+            empty.alias("fixed"),
+            empty.alias("cleaned"),
+            empty.alias("normalized"),
+        ).cast(cls.HISTORY_SEQUENCE_TYPE)
+
+    @classmethod
+    def _history_sequence_struct(
+            cls,
+            fixed_extraction: F.Column,
+            fixed: F.Column,
+            cleaned: F.Column,
+            normalized: F.Column,
+    ) -> F.Column:
+        empty = F.array().cast(ArrayType(StringType()))
+        return F.struct(
+            F.coalesce(fixed_extraction, empty).alias("fixed_extraction"),
+            F.coalesce(fixed, empty).alias("fixed"),
+            F.coalesce(cleaned, empty).alias("cleaned"),
+            F.coalesce(normalized, empty).alias("normalized"),
+        ).cast(cls.HISTORY_SEQUENCE_TYPE)
+
+    @classmethod
+    def _history_stage_for_process(cls, process: str) -> str:
+        stage = cls.HISTORY_PROCESS_STAGE.get(process)
+        if stage is None:
+            raise ValueError(f"Unknown history process '{process}' (no sequence stage)")
+        return stage
+
     def _ensure_history_columns(self, df: TracedDataFrame, fields) -> TracedDataFrame:
         """Add missing ``*_history`` / ``*_history_sequence`` columns in one Project."""
         mapping = {}
@@ -91,7 +148,46 @@ class PortadaCleaning(DeltaDataLayer):
             if hist_col not in existing and hist_col not in mapping:
                 mapping[hist_col] = F.lit(None).cast(self.HISTORY_MAP_TYPE)
             if seq_col not in existing and seq_col not in mapping:
-                mapping[seq_col] = F.array().cast(ArrayType(StringType()))
+                mapping[seq_col] = self._empty_history_sequence()
+        return self._with_columns(df, mapping)
+
+    def _seed_history_sequence_stage(self, df: TracedDataFrame, stage: str) -> TracedDataFrame:
+        """
+        For every schema field, if ``stage`` array is empty and the previous stage is not,
+        set ``stage`` to ``[last(previous)]``.
+        """
+        if stage not in self.HISTORY_SEQUENCE_STAGES:
+            raise ValueError(f"Unknown history_sequence stage '{stage}'")
+        stage_idx = self.HISTORY_SEQUENCE_STAGES.index(stage)
+        if stage_idx == 0:
+            return df
+        prev_stage = self.HISTORY_SEQUENCE_STAGES[stage_idx - 1]
+        props = self._schema_properties(self._schema) if self._schema else {}
+        fields = [f for f in props if f"{f}_{self.HISTORY_SEQUENCE_FIELD}" in df.columns
+                  or f in df.columns]
+        if not fields:
+            return df
+        df = self._ensure_history_columns(df, fields)
+        empty = F.array().cast(ArrayType(StringType()))
+        mapping = {}
+        for field in fields:
+            seq_col = f"{field}_{self.HISTORY_SEQUENCE_FIELD}"
+            seq = F.coalesce(F.col(seq_col), self._empty_history_sequence())
+            stage_arr = F.coalesce(seq.getField(stage), empty)
+            prev_arr = F.coalesce(seq.getField(prev_stage), empty)
+            needs_seed = (F.size(stage_arr) == 0) & (F.size(prev_arr) > 0)
+            seeded_stage = F.when(
+                needs_seed,
+                F.array(F.element_at(prev_arr, F.lit(-1))),
+            ).otherwise(stage_arr)
+            # Rebuild struct replacing only the target stage field
+            parts = []
+            for s in self.HISTORY_SEQUENCE_STAGES:
+                if s == stage:
+                    parts.append(seeded_stage.alias(s))
+                else:
+                    parts.append(F.coalesce(seq.getField(s), empty).alias(s))
+            mapping[seq_col] = F.struct(*parts).cast(self.HISTORY_SEQUENCE_TYPE)
         return self._with_columns(df, mapping)
 
     def _history_process_column_updates(
@@ -108,11 +204,17 @@ class PortadaCleaning(DeltaDataLayer):
 
         Removes any existing ``process`` key before ``map_concat`` so Spark does not
         raise DUPLICATED_MAP_KEY under the default mapKeyDedupPolicy=EXCEPTION.
+        Appends ``process`` to the matching ``history_sequence`` stage array, seeding
+        from the previous stage's last item when that stage array is still empty.
         """
         hist_col = f"{field}_{self.HISTORY_FIELD}"
         seq_col = f"{field}_{self.HISTORY_SEQUENCE_FIELD}"
+        stage = self._history_stage_for_process(process)
+        stage_idx = self.HISTORY_SEQUENCE_STAGES.index(stage)
+        empty = F.array().cast(ArrayType(StringType()))
+
         hist = F.coalesce(F.col(hist_col), F.create_map().cast(self.HISTORY_MAP_TYPE))
-        seq = F.coalesce(F.col(seq_col), F.array().cast(ArrayType(StringType())))
+        seq = F.coalesce(F.col(seq_col), self._empty_history_sequence())
         existing_entry = F.element_at(hist, F.lit(process))
         new_ops = F.coalesce(operations_col, F.array().cast(ArrayType(StringType())))
         if merge_operations:
@@ -131,8 +233,27 @@ class PortadaCleaning(DeltaDataLayer):
         )
         hist_without = F.map_filter(hist, lambda k, _v: k != F.lit(process))
         updated_hist = F.map_concat(hist_without, F.create_map(F.lit(process), new_entry))
-        already_in_seq = F.array_contains(seq, F.lit(process))
-        updated_seq = F.when(already_in_seq, seq).otherwise(F.concat(seq, F.array(F.lit(process))))
+
+        stage_arr = F.coalesce(seq.getField(stage), empty)
+        if stage_idx > 0:
+            prev_arr = F.coalesce(seq.getField(self.HISTORY_SEQUENCE_STAGES[stage_idx - 1]), empty)
+            seeded = F.when(
+                (F.size(stage_arr) == 0) & (F.size(prev_arr) > 0),
+                F.array(F.element_at(prev_arr, F.lit(-1))),
+            ).otherwise(stage_arr)
+        else:
+            seeded = stage_arr
+        already_in_seq = F.array_contains(seeded, F.lit(process))
+        updated_stage = F.when(already_in_seq, seeded).otherwise(
+            F.concat(seeded, F.array(F.lit(process)))
+        )
+        parts = []
+        for s in self.HISTORY_SEQUENCE_STAGES:
+            if s == stage:
+                parts.append(updated_stage.alias(s))
+            else:
+                parts.append(F.coalesce(seq.getField(s), empty).alias(s))
+        updated_seq = F.struct(*parts).cast(self.HISTORY_SEQUENCE_TYPE)
         return {
             hist_col: F.when(row_condition, updated_hist).otherwise(F.col(hist_col)),
             seq_col: F.when(row_condition, updated_seq).otherwise(F.col(seq_col)),
@@ -205,6 +326,7 @@ class PortadaCleaning(DeltaDataLayer):
         Fill field content from other columns according to the 'fill_with' specs
         in the JSON schema_path. Also records ``fill_gaps`` history and DataframeOperation.
         """
+        df = self._seed_history_sequence_stage(df, "fixed")
         return self._apply_schema_fill_attribute(
             df, attr_name="fill_with", process="fill_gaps"
         )
@@ -644,7 +766,12 @@ class PortadaCleaning(DeltaDataLayer):
                     F.array().cast(ArrayType(StringType())).alias("operations"),
                 )
                 history_updates[hist_col] = F.create_map(F.lit("extraction"), empty_entry)
-                history_updates[seq_col] = F.array(F.lit("extraction"))
+                history_updates[seq_col] = self._history_sequence_struct(
+                    F.array(F.lit("extraction")),
+                    F.array().cast(ArrayType(StringType())),
+                    F.array().cast(ArrayType(StringType())),
+                    F.array().cast(ArrayType(StringType())),
+                )
                 cols_to_drop.extend([c for c in [detailed_col, method_col] if c in df.columns])
                 continue
 
@@ -707,10 +834,16 @@ class PortadaCleaning(DeltaDataLayer):
                 has_boat,
                 F.map_concat(base_map, F.create_map(F.lit("boat_fact_model"), boat_entry)),
             ).otherwise(base_map)
-            sequence = F.when(
+            fe_array = F.when(
                 has_boat,
                 F.array(F.lit("extraction"), F.lit("boat_fact_model")),
             ).otherwise(F.array(F.lit("extraction")))
+            sequence = self._history_sequence_struct(
+                fe_array,
+                F.array().cast(ArrayType(StringType())),
+                F.array().cast(ArrayType(StringType())),
+                F.array().cast(ArrayType(StringType())),
+            )
 
             history_updates[hist_col] = full_map.cast(self.HISTORY_MAP_TYPE)
             history_updates[seq_col] = sequence
@@ -723,7 +856,7 @@ class PortadaCleaning(DeltaDataLayer):
             if hist_col not in history_updates and hist_col not in df.columns:
                 history_updates[hist_col] = F.lit(None).cast(self.HISTORY_MAP_TYPE)
             if seq_col not in history_updates and seq_col not in df.columns:
-                history_updates[seq_col] = F.array().cast(ArrayType(StringType()))
+                history_updates[seq_col] = self._empty_history_sequence()
 
         df = self._with_columns(df, history_updates)
         if cols_to_drop:
@@ -1068,6 +1201,7 @@ class PortadaCleaning(DeltaDataLayer):
         if not properties:
             return df
 
+        df = self._seed_history_sequence_stage(df, "cleaned")
         column_updates = {}
         nullified_tmps = []
         history_updates = []
@@ -1112,9 +1246,11 @@ class PortadaCleaning(DeltaDataLayer):
 
     @staticmethod
     def _flatten_string_col(col_expr: F.Column) -> F.Column:
-        """Lowercase + reemplaç de caràcters accentuats comuns."""
+        """Lowercase + reemplaç de caràcters accentuats comuns; ``\\ufffd`` → ``_``."""
         lowered = F.lower(col_expr)
-        return F.translate(lowered, FLATTEN_STRINGS_FROM, FLATTEN_STRINGS_TO)
+        flattened = F.translate(lowered, FLATTEN_STRINGS_FROM, FLATTEN_STRINGS_TO)
+        # F.regexp_replace(flattened, r"[^\x00-\x7F]", "_")
+        return F.regexp_replace(flattened, "\ufffd", "_")
 
     @staticmethod
     def _flatten_strings_by_schema(col_expr: F.Column, schema: dict) -> F.Column:
@@ -1778,7 +1914,7 @@ class PortadaCleaning(DeltaDataLayer):
         Build a column expression with the correct Spark type for a missing column.
         - Base fields (in schema_path): type from config/schema_path.json via json_schema_to_spark_type.
         - <nom_camp>_history: map process -> {obtained_value, operations}.
-        - <nom_camp>_history_sequence: array of process keys in order.
+        - <nom_camp>_history_sequence: struct of four process-key arrays by stage.
         """
         props = self._schema_properties(self._schema)
         suffix_hist = f"_{PortadaCleaning.HISTORY_FIELD}"
@@ -1791,7 +1927,7 @@ class PortadaCleaning(DeltaDataLayer):
         if col.endswith(suffix_hist):
             return F.lit(None).cast(PortadaCleaning.HISTORY_MAP_TYPE).alias(col)
         if col.endswith(suffix_seq):
-            return F.array().cast(ArrayType(StringType())).alias(col)
+            return PortadaCleaning._empty_history_sequence().alias(col)
         return F.lit(None).alias(col)
 
     @staticmethod
@@ -2898,7 +3034,7 @@ class BoatFactCleaning(PortadaCleaning, BoatFactCitationExtractor, BoatFactVoice
         _, properties = self.get_schema_and_properties(self._schema)
         # Only fields that flatten_string_characters can actually change (skips not_cleanable).
         string_fields = []
-        df = ship_entries_df
+        df = self._seed_history_sequence_stage(ship_entries_df, "normalized")
         before_updates = {}
         before_tmps = []
         for field_name, field_schema in properties.items():
