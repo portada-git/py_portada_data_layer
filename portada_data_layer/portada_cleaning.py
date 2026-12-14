@@ -57,17 +57,20 @@ class PortadaCleaning(DeltaDataLayer):
         "extraction": "fixed_extraction",
         "boat_fact_model": "fixed_extraction",
         "fix_extraction_inconsistencies": "fixed_extraction",
+        "data_preprocessing_by_id": "fixed_extraction",
         "fill_gaps": "fixed",
         "fixing": "fixed",
         "calculation": "fixed",
         "cleaned": "cleaned",
         "normalized": "normalized",
     }
+    DATA_PREPROCESSING_BY_ID_PROCESS = "data_preprocessing_by_id"
 
     def __init__(self, builder=None, cfg_json: dict = None):
         super().__init__(builder=builder, cfg_json=cfg_json)
         self._schema = {}
         self._mapping_to_clean_chars = {}
+        self._data_preprocessing_by_id = None
         self._current_process_level = 1
 
     @staticmethod
@@ -318,6 +321,11 @@ class PortadaCleaning(DeltaDataLayer):
 
     def use_mapping_to_clean_chars(self, mapping: dict):
         self._mapping_to_clean_chars = mapping
+        return self
+
+    def use_data_preprocessing_by_id(self, cfg: dict):
+        """Configure ID-keyed preprocessing JSON (e.g. dm_pt_ocr_extraido.json)."""
+        self._data_preprocessing_by_id = cfg
         return self
 
     @data_transformer_method(description="fill row fields from other columns using schema_path fill_with")
@@ -656,6 +664,145 @@ class PortadaCleaning(DeltaDataLayer):
         entries_df = entries_df.sortWithinPartitions(*partition_by)
         self.write_delta("original_data", *container_path, df=entries_df, mode="merge", key_id_name=key_id_name, partition_by=partition_by)
         return entries_df
+
+    def data_preprocessing_by_id(
+            self,
+            *container_path,
+            entries_df: TracedDataFrame | None = None,
+    ) -> TracedDataFrame | None:
+        """
+        Apply ID-keyed field assignments from ``use_data_preprocessing_by_id`` config
+        via a small-source Delta merge on ``original_data``, then re-read from disk.
+
+        Config keys: operation_id, operation_desc, field_id, field_to_be_assigned, from.
+        """
+        cfg = self._data_preprocessing_by_id
+        if not cfg:
+            return entries_df
+
+        required = (
+            "operation_id",
+            "operation_desc",
+            "field_id",
+            "field_to_be_assigned",
+            "from",
+        )
+        missing = [k for k in required if k not in cfg]
+        if missing:
+            raise ValueError(
+                f"data_preprocessing_by_id config missing keys: {missing}"
+            )
+
+        field_id = cfg["field_id"]
+        field = cfg["field_to_be_assigned"]
+        operation_id = str(cfg["operation_id"])
+        operation_desc = str(cfg.get("operation_desc") or "")
+        from_list = cfg["from"]
+        if not isinstance(from_list, list) or not from_list:
+            return entries_df
+
+        process = self.DATA_PREPROCESSING_BY_ID_PROCESS
+        rows = []
+        for item in from_list:
+            if not isinstance(item, dict):
+                continue
+            if field_id not in item or field not in item:
+                continue
+            rows.append({field_id: item[field_id], field: item[field]})
+        if not rows:
+            logger.warning(
+                "data_preprocessing_by_id: no usable rows in 'from' "
+                "(need %s and %s)",
+                field_id,
+                field,
+            )
+            return entries_df
+
+        table_args = ("original_data",) + tuple(container_path)
+        if not self.is_delta_table(*table_args):
+            logger.warning(
+                "data_preprocessing_by_id: Delta table %s not found; skip",
+                table_args,
+            )
+            return entries_df
+
+        updates_df = self.spark.createDataFrame(rows).withColumnRenamed(
+            field, "__prep_new_value"
+        )
+        target_df = self.get_delta_table(*table_args).toDF()
+        matched = target_df.join(updates_df, on=field_id, how="inner")
+        if not matched.head(1):
+            logger.warning(
+                "data_preprocessing_by_id: no matching rows for %s in %s",
+                field_id,
+                table_args,
+            )
+            self._register_dataframe_operation(DataframeOperation(
+                type="modify",
+                stage="cleaning",
+                field=field,
+                process=process,
+                operation=operation_id,
+                detailed_operation=json.dumps(cfg, ensure_ascii=False),
+                description=operation_desc,
+            ))
+            return entries_df
+
+        matched = matched.withColumn(field, F.col("__prep_new_value")).drop(
+            "__prep_new_value"
+        )
+        matched_tdf = TracedDataFrame(
+            matched,
+            table_name=self._flatten_table_name(*table_args),
+            df_name="data_preprocessing_by_id_source",
+        )
+        matched_tdf = self._append_history_process(
+            matched_tdf,
+            field=field,
+            process=process,
+            obtained_value_col=F.col(field).cast("string"),
+            operations_col=F.array(F.lit(operation_id)),
+            row_condition=F.lit(True),
+            merge_operations=False,
+        )
+
+        hist_col = f"{field}_{self.HISTORY_FIELD}"
+        seq_col = f"{field}_{self.HISTORY_SEQUENCE_FIELD}"
+        self.get_delta_table(*table_args).alias("current").merge(
+            matched_tdf.toSparkDataFrame().alias("new"),
+            f"current.{field_id} = new.{field_id}",
+        ).whenMatchedUpdate(
+            set={
+                field: f"new.`{field}`",
+                hist_col: f"new.`{hist_col}`",
+                seq_col: f"new.`{seq_col}`",
+            }
+        ).execute()
+
+        self._register_dataframe_operation(DataframeOperation(
+            type="modify",
+            stage="cleaning",
+            field=field,
+            process=process,
+            operation=operation_id,
+            detailed_operation=json.dumps(cfg, ensure_ascii=False),
+            description=operation_desc,
+        ))
+
+        reread = self.read_delta(*table_args)
+        if reread is None:
+            return entries_df
+        if entries_df is not None and "entry_id" in entries_df.columns:
+            batch_keys = entries_df.select("entry_id").distinct()
+            reread = TracedDataFrame(
+                reread.toSparkDataFrame().join(
+                    batch_keys, on="entry_id", how="inner"
+                ),
+                table_name=reread.table_name,
+                df_name=reread.df_name,
+                df_version=reread.df_version,
+            )
+        return reread
 
     def save_entries(self, *container_path, entries_df: TracedDataFrame, key_id_name: str, partition_by:list = None, is_cleaned=False) -> TracedDataFrame:
         entries_df = entries_df.sortWithinPartitions(*partition_by)
@@ -2926,12 +3073,15 @@ class BoatFactCleaning(PortadaCleaning, BoatFactCitationExtractor, BoatFactVoice
 
 
     def save_original_values_of_ship_entries(self, ship_entries_df: TracedDataFrame) -> TracedDataFrame:
-        self.save_original_values_of_entries(self.__container_path, entries_df=ship_entries_df, key_id_name="entry_id",
-                                             partition_by=["publication_name"])
-        return ship_entries_df
-        # self.write_delta("original_data", self.__container_path, df=cargo_ship_entries_df, mode="merge",
-        #                  partition_by=["publication_name", "publication_date", "publication_edition"])
-        # return cargo_ship_entries_df
+        self.save_original_values_of_entries(
+            self.__container_path,
+            entries_df=ship_entries_df,
+            key_id_name="entry_id",
+            partition_by=["publication_name"],
+        )
+        return self.data_preprocessing_by_id(
+            self.__container_path, entries_df=ship_entries_df
+        )
 
     def save_ship_entries(self, ship_entries_df: TracedDataFrame, is_cleaned=False) -> TracedDataFrame:
         self.save_entries(self.__container_path, entries_df=ship_entries_df, key_id_name="entry_id",
