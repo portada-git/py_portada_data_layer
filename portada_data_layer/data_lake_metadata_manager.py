@@ -23,16 +23,18 @@ logger = logging.getLogger("delta_data_layer.data_lake_metadata_manager")
 @dataclass
 class DataframeOperation:
     type: str
-    stage: str
+    phase: str
     field: str
     process: str
     operation: str
+    stage: str | None = None
     detailed_operation: str = ""
     description: str = ""
 
 DATAFRAME_OPERATION_SCHEMA = StructType([
     StructField("type", StringType(), False),
-    StructField("stage", StringType(), False),
+    StructField("phase", StringType(), False),
+    StructField("stage", StringType(), True),
     StructField("field", StringType(), True),
     StructField("process", StringType(), False),
     StructField("description", StringType(), True),
@@ -777,6 +779,7 @@ class DataLakeMetadataManager(PathConfigDeltaDataLayer):
         rows = [
             Row(
                 type=op.type,
+                phase=op.phase,
                 stage=op.stage,
                 field=op.field,
                 process=op.process,
@@ -792,6 +795,7 @@ class DataLakeMetadataManager(PathConfigDeltaDataLayer):
         return [
             DataframeOperation(
                 type=row["type"],
+                phase=row["phase"],
                 stage=row["stage"],
                 field=row["field"],
                 process=row["process"],
@@ -852,10 +856,10 @@ class DataLakeMetadataManager(PathConfigDeltaDataLayer):
     ) -> List[DataframeOperation]:
         """
         Merge type==\"modify\" ops into metadata/operations/modify.
-        Primary key: stage, field, process, operation. Returns non-modify ops.
+        Primary key: phase, field, process, operation. Returns non-modify ops.
         """
         return self._write_typed_operations(
-            operations, "modify", ["stage", "field", "process", "operation"]
+            operations, "modify", ["phase", "field", "process", "operation"]
         )
 
     def read_modify_operations(
@@ -869,10 +873,10 @@ class DataLakeMetadataManager(PathConfigDeltaDataLayer):
     ) -> List[DataframeOperation]:
         """
         Merge type==\"append\" ops into metadata/operations/append.
-        Primary key: stage, process, operation. Returns non-append ops.
+        Primary key: phase, process, operation. Returns non-append ops.
         """
         return self._write_typed_operations(
-            operations, "append", ["stage", "process", "operation"]
+            operations, "append", ["phase", "process", "operation"]
         )
 
     def read_append_operations(
@@ -886,10 +890,10 @@ class DataLakeMetadataManager(PathConfigDeltaDataLayer):
     ) -> List[DataframeOperation]:
         """
         Merge type==\"delete\" ops into metadata/operations/delete.
-        Primary key: stage, process, operation. Returns non-delete ops.
+        Primary key: phase, process, operation. Returns non-delete ops.
         """
         return self._write_typed_operations(
-            operations, "delete", ["stage", "process", "operation"]
+            operations, "delete", ["phase", "process", "operation"]
         )
 
     def read_delete_operations(

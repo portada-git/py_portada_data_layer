@@ -93,10 +93,33 @@ class PortadaCleaning(DeltaDataLayer):
             return json.dumps(spec, ensure_ascii=False, sort_keys=True)
         return str(spec) if spec is not None else ""
 
+    def _make_dataframe_operation(
+            self,
+            *,
+            type: str,
+            field: str,
+            process: str,
+            operation: str,
+            phase: str = "cleaning",
+            detailed_operation: str = "",
+            description: str = "",
+    ) -> DataframeOperation:
+        """Build a DataframeOperation with stage derived from HISTORY_PROCESS_STAGE."""
+        return DataframeOperation(
+            type=type,
+            phase=phase,
+            stage=self.HISTORY_PROCESS_STAGE.get(process),
+            field=field,
+            process=process,
+            operation=operation,
+            detailed_operation=detailed_operation,
+            description=description,
+        )
+
     def _register_dataframe_operation(self, op: DataframeOperation) -> None:
-        key = (op.type, op.stage, op.field, op.process, op.operation)
+        key = (op.type, op.phase, op.field, op.process, op.operation)
         existing = {
-            (o.type, o.stage, o.field, o.process, o.operation) for o in self.dataframe_operations
+            (o.type, o.phase, o.field, o.process, o.operation) for o in self.dataframe_operations
         }
         if key not in existing:
             self.dataframe_operations.append(op)
@@ -371,9 +394,8 @@ class PortadaCleaning(DeltaDataLayer):
                 if not isinstance(spec, dict):
                     continue
                 op_id = self._history_spec_id(spec, index)
-                self._register_dataframe_operation(DataframeOperation(
+                self._register_dataframe_operation(self._make_dataframe_operation(
                     type="modify",
-                    stage="cleaning",
                     field=field_name,
                     process=process,
                     operation=op_id,
@@ -505,9 +527,8 @@ class PortadaCleaning(DeltaDataLayer):
                 op_id = str(spec["id"])
             elif not isinstance(spec, dict):
                 op_id = f"{index:04d}"
-            self._register_dataframe_operation(DataframeOperation(
+            self._register_dataframe_operation(self._make_dataframe_operation(
                 type="delete",
-                stage="cleaning",
                 field="",
                 process="delete_if",
                 operation=op_id,
@@ -561,9 +582,8 @@ class PortadaCleaning(DeltaDataLayer):
                 computed = PortadaCleaning._calc_data_difference(parameters)
             else:
                 continue
-            self._register_dataframe_operation(DataframeOperation(
+            self._register_dataframe_operation(self._make_dataframe_operation(
                 type="modify",
-                stage="cleaning",
                 field=field_name,
                 process="calculation",
                 operation=operation,
@@ -737,9 +757,8 @@ class PortadaCleaning(DeltaDataLayer):
                 field_id,
                 table_args,
             )
-            self._register_dataframe_operation(DataframeOperation(
+            self._register_dataframe_operation(self._make_dataframe_operation(
                 type="modify",
-                stage="cleaning",
                 field=field,
                 process=process,
                 operation=operation_id,
@@ -779,9 +798,8 @@ class PortadaCleaning(DeltaDataLayer):
             }
         ).execute()
 
-        self._register_dataframe_operation(DataframeOperation(
+        self._register_dataframe_operation(self._make_dataframe_operation(
             type="modify",
-            stage="cleaning",
             field=field,
             process=process,
             operation=operation_id,
@@ -874,26 +892,23 @@ class PortadaCleaning(DeltaDataLayer):
             stats = df.agg(*agg_exprs).collect()[0].asDict()
             for alias, field, method in alias_to_field_method:
                 if stats.get(alias):
-                    self._register_dataframe_operation(DataframeOperation(
+                    self._register_dataframe_operation(self._make_dataframe_operation(
                         type="modify",
-                        stage="cleaning",
                         field=field,
                         process="extraction",
                         operation=method,
                     ))
 
         if BoatFactDataModel.PUBLICATION_DATE_FIELD in props:
-            self._register_dataframe_operation(DataframeOperation(
+            self._register_dataframe_operation(self._make_dataframe_operation(
                 type="modify",
-                stage="cleaning",
                 field=BoatFactDataModel.PUBLICATION_DATE_FIELD,
                 process="boat_fact_model",
                 operation="datetime to string date",
             ))
         if "entry_id" in props:
-            self._register_dataframe_operation(DataframeOperation(
+            self._register_dataframe_operation(self._make_dataframe_operation(
                 type="modify",
-                stage="cleaning",
                 field="entry_id",
                 process="boat_fact_model",
                 operation="create unique ID",
@@ -1133,9 +1148,8 @@ class PortadaCleaning(DeltaDataLayer):
 
             ops = self._cleaning_ops_for_field(field_name, field_schema)
             for op_name, detailed in ops:
-                self._register_dataframe_operation(DataframeOperation(
+                self._register_dataframe_operation(self._make_dataframe_operation(
                     type="modify",
-                    stage="cleaning",
                     field=field_name,
                     process="fixing",
                     operation=op_name,
@@ -1359,9 +1373,8 @@ class PortadaCleaning(DeltaDataLayer):
             if schema_type == "string":
                 continue
             data_type_name = schema_type or "unknown"
-            self._register_dataframe_operation(DataframeOperation(
+            self._register_dataframe_operation(self._make_dataframe_operation(
                 type="modify",
-                stage="cleaning",
                 field=field_name,
                 process="cleaned",
                 operation=f"cast_to_{data_type_name}",
@@ -1502,9 +1515,8 @@ class PortadaCleaning(DeltaDataLayer):
             for field in root_idem_fields:
                 if field not in df.columns:
                     continue
-                self._register_dataframe_operation(DataframeOperation(
+                self._register_dataframe_operation(self._make_dataframe_operation(
                     type="modify",
-                    stage="cleaning",
                     field=field,
                     process="fixing",
                     operation="resolve_idems",
@@ -3195,9 +3207,8 @@ class BoatFactCleaning(PortadaCleaning, BoatFactCitationExtractor, BoatFactVoice
             if "not_cleanable" in (field_schema.get("for_cleaning") or []):
                 continue
             string_fields.append(field_name)
-            self._register_dataframe_operation(DataframeOperation(
+            self._register_dataframe_operation(self._make_dataframe_operation(
                 type="modify",
-                stage="cleaning",
                 field=field_name,
                 process="normalized",
                 operation="normalize_string",

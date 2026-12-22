@@ -1,7 +1,8 @@
 import logging
 import os
 import shutil
-from typing import Any, Dict, Literal, Optional, Sequence, Union
+from dataclasses import dataclass, fields
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Union
 
 from pyspark.sql import Column, DataFrame, functions as F
 from pyspark.sql.types import ArrayType, StructType
@@ -11,7 +12,10 @@ from splink.backends.spark import SparkAPI
 from splink.blocking_analysis import count_comparisons_from_blocking_rule
 
 from portada_data_layer.portada_patcher_data_layer import BoatFactPatcherDataLayer
-from portada_data_layer.portada_linker_with_splink import PortadaLinkerWithSplink
+from portada_data_layer.portada_linker_with_splink import (
+    DEFAULT_TOP_N_PER_TEXT,
+    PortadaLinkerWithSplink,
+)
 from portada_data_layer import DeltaDataLayer, TracedDataFrame
 from portada_data_layer.portada_delta_common import registry_to_portada_builder, BoatFactConstants
 from portada_data_layer.portada_extraction_for_disambiguation import BoatFactCitationExtractor, BoatFactVoicesExtractor
@@ -19,7 +23,306 @@ from portada_data_layer.portada_extraction_for_disambiguation import BoatFactCit
 logger = logging.getLogger(__name__)
 
 SparkCheckpointCleanup = Optional[Literal["start", "stop"]]
-_CITATION_ENRICHMENT_FIELDS = ("voice_id", "voice_normalized", "match_probability")
+CANDIDATES_COLUMN = "candidates"
+_CITATION_ENRICHMENT_FIELDS = (CANDIDATES_COLUMN,)
+# Single-candidate columns written before candidate lists; dropped on re-enrichment.
+_LEGACY_CITATION_ENRICHMENT_FIELDS = ("voice_id", "voice_normalized", "match_probability")
+
+LIST_TYPE_COMPLETE = "complete"
+LIST_TYPE_INCOMPLETE = "incomplete"
+
+
+@dataclass(frozen=True)
+class CandidateSelection:
+    """Which predicted names become a citation's candidates.
+
+    * ``threshold``: absolute minimum ``match_probability`` of a candidate.
+    * ``list_type``: ``"complete"`` when the known voices cover every possible
+      entity: a non-blank citation with no name above the threshold still gets
+      its top-scoring name(s). ``"incomplete"`` keeps only names above the
+      threshold (unknown entities are left for a later discovery phase).
+    * ``max_tied_candidates``: in that complete-list fallback, names tied at the
+      top score are added all together, or none when there are more than this.
+    * ``max_weight_gap``: optional pruning, in bits of ``match_weight``. A name
+      above the threshold is kept only if its weight is at least the top
+      name's weight minus this gap (10 bits = 1024 times less likely than the
+      top). Probabilities saturate near 1 (``barca`` 100 % vs ``bergantin``
+      99.2 %) while weights do not (27.1 vs 6.9). ``None`` disables it.
+
+    Read from ``entity_categories.<entity>.candidate_selection`` of the
+    disambiguation config; missing keys take these defaults.
+    """
+
+    list_type: str = LIST_TYPE_COMPLETE
+    threshold: float = 0.65
+    max_tied_candidates: int = 15
+    max_weight_gap: Optional[float] = None
+
+    def __post_init__(self):
+        if self.list_type not in (LIST_TYPE_COMPLETE, LIST_TYPE_INCOMPLETE):
+            raise ValueError(
+                f"list_type must be '{LIST_TYPE_COMPLETE}' or '{LIST_TYPE_INCOMPLETE}', "
+                f"got {self.list_type!r}"
+            )
+        if not 0.0 <= float(self.threshold) <= 1.0:
+            raise ValueError(f"threshold must be between 0 and 1, got {self.threshold!r}")
+        if int(self.max_tied_candidates) < 1:
+            raise ValueError(
+                f"max_tied_candidates must be at least 1, got {self.max_tied_candidates!r}"
+            )
+        if self.max_weight_gap is not None and float(self.max_weight_gap) < 0:
+            raise ValueError(f"max_weight_gap must be >= 0, got {self.max_weight_gap!r}")
+
+    @classmethod
+    def from_entity_cfg(cls, entity_cfg: Optional[Dict[str, Any]]) -> "CandidateSelection":
+        values = dict((entity_cfg or {}).get("candidate_selection") or {})
+        valid_keys = {f.name for f in fields(cls)}
+        unknown_keys = set(values) - valid_keys
+        if unknown_keys:
+            raise ValueError(
+                f"Unknown candidate_selection keys: {', '.join(sorted(unknown_keys))}. "
+                f"Valid keys: {', '.join(sorted(valid_keys))}"
+            )
+        return cls(**values)
+
+    @property
+    def stored_candidates_per_text(self) -> int:
+        """Names to keep per text in batch storage: enough to see a tie larger
+        than ``max_tied_candidates``."""
+        return max(DEFAULT_TOP_N_PER_TEXT, int(self.max_tied_candidates) + 1)
+
+
+def select_candidates(
+    df_predictions: Union[DataFrame, TracedDataFrame],
+    selection: Optional[CandidateSelection] = None,
+    text_col: str = "citation",
+) -> DataFrame:
+    """Candidate list per citation text from text-level (or expanded) predictions.
+
+    Returns ``(text_col, candidates)`` where ``candidates`` is an array of
+    ``struct<voice_id, voice_normalized, voice, match_probability, rank>``
+    ordered by decreasing probability. Texts that end up with no candidate are
+    absent. Null and blank texts never get candidates.
+    """
+    selection = selection or CandidateSelection()
+    if isinstance(df_predictions, TracedDataFrame):
+        df_predictions = df_predictions.toSparkDataFrame()
+    required = [text_col, "normalized_name", "name", "match_probability"]
+    if selection.max_weight_gap is not None:
+        required.append("match_weight")
+    for col_name in required:
+        if col_name not in df_predictions.columns:
+            raise ValueError(f"df_predictions must include column '{col_name}'")
+
+    prob = F.col("match_probability")
+    weight = (
+        F.col("match_weight").cast("double")
+        if "match_weight" in df_predictions.columns
+        else F.lit(None).cast("double")
+    )
+    voice = (
+        F.col("voice").cast("string")
+        if "voice" in df_predictions.columns
+        else F.lit(None).cast("string")
+    )
+    scored = df_predictions.select(
+        F.col(text_col),
+        "normalized_name",
+        "name",
+        voice.alias("voice"),
+        prob.cast("double").alias("match_probability"),
+        weight.alias("match_weight"),
+    ).filter(
+        F.col(text_col).isNotNull()
+        & (F.trim(F.col(text_col)) != F.lit(""))
+        & F.col("normalized_name").isNotNull()
+        & prob.isNotNull()
+    )
+    # One row per name (expanded input repeats a text once per citation).
+    per_name = Window.partitionBy(text_col, "normalized_name").orderBy(
+        prob.desc(), F.col("voice")
+    )
+    scored = scored.withColumn("_dup", F.row_number().over(per_name)).filter(
+        F.col("_dup") == 1
+    ).drop("_dup")
+
+    by_text = Window.partitionBy(text_col)
+    scored = (
+        scored.withColumn("_top", F.max(prob).over(by_text))
+        .withColumn(
+            "_n_top", F.sum(F.when(prob == F.col("_top"), 1).otherwise(0)).over(by_text)
+        )
+        .withColumn("_top_weight", F.max(F.col("match_weight")).over(by_text))
+    )
+    threshold = F.lit(float(selection.threshold))
+    keep = prob >= threshold
+    if selection.max_weight_gap is not None:
+        keep = keep & (
+            F.col("match_weight")
+            >= F.col("_top_weight") - F.lit(float(selection.max_weight_gap))
+        )
+    if selection.list_type == LIST_TYPE_COMPLETE:
+        keep = keep | (
+            (F.col("_top") < threshold)
+            & (prob == F.col("_top"))
+            & (F.col("_n_top") <= F.lit(int(selection.max_tied_candidates)))
+        )
+
+    rank_window = Window.partitionBy(text_col).orderBy(prob.desc(), F.col("normalized_name"))
+    ranked = scored.filter(keep).withColumn("rank", F.row_number().over(rank_window))
+    collected = ranked.groupBy(text_col).agg(
+        F.sort_array(
+            F.collect_list(
+                F.struct(
+                    F.col("rank").cast("int").alias("rank"),
+                    F.col("name").cast("string").alias("voice_id"),
+                    F.col("normalized_name").cast("string").alias("voice_normalized"),
+                    F.col("voice").alias("voice"),
+                    F.col("match_probability").alias("match_probability"),
+                )
+            )
+        ).alias("_sorted")
+    )
+    return collected.select(
+        F.col(text_col),
+        F.transform(
+            F.col("_sorted"),
+            lambda c: F.struct(
+                c["voice_id"].alias("voice_id"),
+                c["voice_normalized"].alias("voice_normalized"),
+                c["voice"].alias("voice"),
+                c["match_probability"].alias("match_probability"),
+                c["rank"].alias("rank"),
+            ),
+        ).alias(CANDIDATES_COLUMN),
+    )
+
+
+@dataclass(frozen=True)
+class EntityDisambiguationSpec:
+    """How to train, predict, enrich and persist one voice-citation entity.
+
+    ``cfg_key`` is the key in ``disambiguation_cfg["entity_categories"]``;
+    ``extract_citations(layer, df_entries)`` returns the citations to link;
+    ``save_enriched`` is the name of the ``BoatFactDisambiguation`` method that
+    stores the enriched citations.
+    """
+
+    cfg_key: str
+    entity_field_name: str
+    known_entity: str
+    model_file: str
+    batches_subdir: str
+    results_subdir: str
+    extract_citations: Callable
+    save_enriched: str
+
+
+# Default spec values per entity (cfg_key defaults to the entity name).
+_DEFAULT_ENTITY_SPEC_VALUES: Dict[str, Dict[str, Any]] = {
+    "port": dict(
+        entity_field_name="travel_departure_port",
+        known_entity=BoatFactConstants.PORT_ENTITY,
+        model_file="port_model.json",
+        batches_subdir="port_training_results",
+        results_subdir="port_training_results",
+        extract_citations=lambda layer, df: layer.extract_ports(df),
+        save_enriched="save_enriched_port_citations",
+    ),
+    "ship_type": dict(
+        entity_field_name="ship_type",
+        known_entity=BoatFactConstants.SHIP_TYPE_ENTITY,
+        model_file="ship_type_model.json",
+        batches_subdir="ship_type_training_results",
+        results_subdir="ship_type_training_results",
+        extract_citations=lambda layer, df: layer.extract_ship_types(df),
+        save_enriched="save_enriched_ship_type_citations",
+    ),
+    "ship_tons": dict(
+        entity_field_name="ship_tons_unit",
+        known_entity=BoatFactConstants.SHIP_TONS_ENTITY,
+        model_file="ship_tons_model.json",
+        batches_subdir="ship_tons_training_results",
+        results_subdir="ship_tons_training_results",
+        extract_citations=lambda layer, df: layer.extract_ship_tons_units(df),
+        save_enriched="save_enriched_ship_tons_unit_citations",
+    ),
+    "travel_duration": dict(
+        entity_field_name="travel_duration_unit",
+        known_entity=BoatFactConstants.TRAVEL_DURATION_ENTITY,
+        model_file="travel_duration_model.json",
+        batches_subdir="travel_duration_training_results",
+        results_subdir="travel_duration_training_results",
+        extract_citations=lambda layer, df: layer.extract_travel_duration(df),
+        save_enriched="save_enriched_travel_duration_citations",
+    ),
+    "master_role": dict(
+        entity_field_name="master_role",
+        known_entity=BoatFactConstants.MASTER_ROLE_ENTITY,
+        model_file="master_role_model.json",
+        batches_subdir="master_role_training_results",
+        results_subdir="master_role_training_results",
+        extract_citations=lambda layer, df: layer.extract_master_roles(df),
+        save_enriched="save_enriched_master_role_citations",
+    ),
+    "commodity": dict(
+        entity_field_name="cargo_commodity",
+        known_entity=BoatFactConstants.COMMODITY_ENTITY,
+        model_file="commodity_model.json",
+        batches_subdir="commodity_training_results",
+        results_subdir="commodity_training_results",
+        extract_citations=lambda layer, df: layer.extract_cargo_comodities(df),
+        save_enriched="save_enriched_cargo_commodity_citations",
+    ),
+    "unit": dict(
+        entity_field_name="cargo_unit",
+        known_entity=BoatFactConstants.UNIT_ENTITY,
+        model_file="unit_model.json",
+        batches_subdir="unit_training_results",
+        results_subdir="unit_training_results",
+        extract_citations=lambda layer, df: layer.extract_cargo_units(df),
+        save_enriched="save_enriched_cargo_unit_citations",
+    ),
+    "flag": dict(
+        entity_field_name="ship_flag",
+        known_entity=BoatFactConstants.FLAG_ENTITY,
+        model_file="flag_model.json",
+        batches_subdir="flag_training_results",
+        results_subdir="flag_training_results",
+        extract_citations=lambda layer, df: layer.extract_ship_flags(df),
+        save_enriched="save_enriched_ship_flag_citations",
+    ),
+}
+
+
+def default_entity_spec(
+    entity_name: str, params: Optional[Dict[str, Any]] = None
+) -> EntityDisambiguationSpec:
+    """Build the spec for ``entity_name``: values in ``params`` override the defaults.
+
+    Every key of ``params`` is optional and must be an ``EntityDisambiguationSpec``
+    field; missing keys take the default value for that entity.
+    """
+    if entity_name not in _DEFAULT_ENTITY_SPEC_VALUES:
+        raise ValueError(
+            f"Unknown entity '{entity_name}'. "
+            f"Known entities: {', '.join(_DEFAULT_ENTITY_SPEC_VALUES)}"
+        )
+    params = dict(params or {})
+    valid_keys = {f.name for f in fields(EntityDisambiguationSpec)}
+    unknown_keys = set(params) - valid_keys
+    if unknown_keys:
+        raise ValueError(
+            f"Unknown EntityDisambiguationSpec keys: {', '.join(sorted(unknown_keys))}. "
+            f"Valid keys: {', '.join(sorted(valid_keys))}"
+        )
+    values = {"cfg_key": entity_name, **_DEFAULT_ENTITY_SPEC_VALUES[entity_name], **params}
+    return EntityDisambiguationSpec(**values)
+
+
+def default_entity_specs() -> List[EntityDisambiguationSpec]:
+    """Default specs of every entity (excludes ship/master/merchant names)."""
+    return [default_entity_spec(name) for name in _DEFAULT_ENTITY_SPEC_VALUES]
 
 
 @registry_to_portada_builder
@@ -163,48 +466,42 @@ class BoatFactDisambiguation(DeltaDataLayer, BoatFactCitationExtractor, BoatFact
         self,
         df_predictions: Union[DataFrame, TracedDataFrame],
         df_citations: Union[DataFrame, TracedDataFrame],
-    ) -> Union[DataFrame, TracedDataFrame]:
-        """Add best-match voice fields from expanded Splink predictions to citations.
+        candidate_selection: Optional[CandidateSelection] = None,
+        text_col: str = "citation",
+    ) -> DataFrame:
+        """Add the ``candidates`` list of each citation from the predictions.
 
-        ``df_predictions`` must be the expanded form returned by
-        ``PortadaLinkerWithSplink.ensure_expanded_predictions`` (one row per
-        citation × normalized_name). For each citation ``id``, the voice with
-        the highest ``match_probability`` is kept and joined back onto
-        ``df_citations`` as ``voice_id``, ``voice_normalized``, and
-        ``match_probability``.
+        ``df_predictions`` is the text-level output of
+        ``PortadaLinkerWithSplink.ensure_text_predictions`` (or the per-citation
+        ``ensure_expanded_predictions``); both carry ``text_col``. Candidates are
+        chosen per text with ``candidate_selection`` (see
+        :func:`select_candidates`) and joined onto every citation with that
+        text. Citations without candidates get an empty list.
         """
         if df_predictions is None:
             raise ValueError("df_predictions is required")
         if df_citations is None:
             raise ValueError("df_citations is required")
-        for col_name in ("id", "normalized_name", "name", "match_probability"):
-            if col_name not in df_predictions.columns:
-                raise ValueError(f"df_predictions must include column '{col_name}'")
-        if "id" not in df_citations.columns:
-            raise ValueError("df_citations must include column 'id'")
+        if isinstance(df_citations, TracedDataFrame):
+            df_citations = df_citations.toSparkDataFrame()
+        if text_col not in df_citations.columns:
+            raise ValueError(f"df_citations must include column '{text_col}'")
 
-        rank_window = Window.partitionBy("id").orderBy(
-            F.col("match_probability").desc_nulls_last(),
-            F.col("normalized_name"),
+        candidates = select_candidates(df_predictions, candidate_selection, text_col)
+        candidates_type = candidates.schema[CANDIDATES_COLUMN].dataType
+
+        stale = [
+            c
+            for c in (*_LEGACY_CITATION_ENRICHMENT_FIELDS, CANDIDATES_COLUMN)
+            if c in df_citations.columns
+        ]
+        if stale:
+            df_citations = df_citations.drop(*stale)
+
+        return df_citations.join(candidates, on=text_col, how="left").withColumn(
+            CANDIDATES_COLUMN,
+            F.coalesce(F.col(CANDIDATES_COLUMN), F.array().cast(candidates_type)),
         )
-        best = (
-            df_predictions.withColumn("_rank", F.row_number().over(rank_window))
-            .filter(F.col("_rank") == 1)
-            .drop("_rank")
-            .select(
-                F.col("id"),
-                F.col("name").alias("voice_id"),
-                F.col("normalized_name").alias("voice_normalized"),
-                F.col("match_probability"),
-            )
-        )
-
-        extra_cols = ["voice_id", "voice_normalized", "match_probability"]
-        existing = [c for c in extra_cols if c in df_citations.columns]
-        if existing:
-            df_citations = df_citations.drop(*existing)
-
-        return df_citations.join(best, on="id", how="left")
 
     @staticmethod
     def _combine_citation_frames(
@@ -251,14 +548,15 @@ class BoatFactDisambiguation(DeltaDataLayer, BoatFactCitationExtractor, BoatFact
         Uses ``field_origin`` to locate the target field on each entry:
 
         * Simple scalar field (e.g. ``ship_flag``): adds
-          ``{field}_voice_id``, ``{field}_voice_normalized``,
-          ``{field}_match_probability``.
+          ``{field}_candidates``.
         * Array / nested path (e.g. ``travel_port_of_call_list`` or
           ``cargo_list.cargo_merchant_name``): uses citation ``*_idx``
           columns (in schema order) to update the element at that
-          position, attaching the same enrichment fields on the
-          containing struct (prefixed with the leaf field name when the
-          path is nested).
+          position, attaching ``candidates`` on the containing struct
+          (``{leaf}_candidates`` when the path is nested).
+
+        Single-candidate columns of earlier runs (``{field}_voice_id``…) are
+        dropped from the entries.
         """
         if df_citations is None:
             raise ValueError("df_citations is required")
@@ -341,7 +639,8 @@ class BoatFactDisambiguation(DeltaDataLayer, BoatFactCitationExtractor, BoatFact
             .drop("_rank")
         )
 
-        existing = [c for c in rename.values() if c in df_entries.columns]
+        legacy = [f"{field_name}_{src}" for src in _LEGACY_CITATION_ENRICHMENT_FIELDS]
+        existing = [c for c in (*rename.values(), *legacy) if c in df_entries.columns]
         if existing:
             df_entries = df_entries.drop(*existing)
         return df_entries.join(best, on="entry_id", how="left")
@@ -420,7 +719,6 @@ class BoatFactDisambiguation(DeltaDataLayer, BoatFactCitationExtractor, BoatFact
         # path == [array] -> enrich the element itself;
         # path == [array, leaf] -> enrich with leaf-prefixed sidecar fields on the element.
         leaf_name = path[1] if len(path) > 1 else None
-        array_type = df_entries.schema[array_col].dataType
 
         exploded = df_entries.select(
             "entry_id",
@@ -432,11 +730,11 @@ class BoatFactDisambiguation(DeltaDataLayer, BoatFactCitationExtractor, BoatFact
             F.struct(*[F.col(c) for c in _CITATION_ENRICHMENT_FIELDS]).alias("_enrich"),
         )
         joined = exploded.join(cites, on=["entry_id", "_arr_idx"], how="left")
-        enriched_elem = F.when(
-            F.col("_enrich").isNull() | F.col("_elem").isNull(),
-            F.col("_elem"),
-        ).otherwise(self._attach_enrichment_to_struct(F.col("_elem"), leaf_name))
-        joined = joined.withColumn("_elem", enriched_elem)
+        # Every element gets the field (null when uncited) so all elements keep
+        # one struct type; withField on a null element stays null.
+        joined = joined.withColumn(
+            "_elem", self._attach_enrichment_to_struct(F.col("_elem"), leaf_name)
+        )
 
         rebuilt_arrays = (
             joined.groupBy("entry_id")
@@ -452,10 +750,11 @@ class BoatFactDisambiguation(DeltaDataLayer, BoatFactCitationExtractor, BoatFact
             )
             .withColumn(
                 array_col,
-                F.when(
-                    F.size(F.col("_sorted")) == 0,
-                    F.lit(None).cast(array_type),
-                ).otherwise(F.expr("transform(_sorted, x -> x.e)")),
+                # Untyped null: the rebuilt elements carry the new fields, so the
+                # original array type would not match.
+                F.when(F.size(F.col("_sorted")) == 0, F.lit(None)).otherwise(
+                    F.expr("transform(_sorted, x -> x.e)")
+                ),
             )
             .select("entry_id", array_col)
         )
@@ -477,7 +776,6 @@ class BoatFactDisambiguation(DeltaDataLayer, BoatFactCitationExtractor, BoatFact
             )
         array_col, inner_array_name = path[0], path[1]
         leaf_name = path[2] if len(path) > 2 else None
-        array_type = df_entries.schema[array_col].dataType
 
         outer = df_entries.select(
             "entry_id",
@@ -498,11 +796,10 @@ class BoatFactDisambiguation(DeltaDataLayer, BoatFactCitationExtractor, BoatFact
             F.struct(*[F.col(c) for c in _CITATION_ENRICHMENT_FIELDS]).alias("_enrich"),
         )
         joined = inner.join(cites, on=["entry_id", "_outer_idx", "_inner_idx"], how="left")
-        enriched_inner = F.when(
-            F.col("_enrich").isNull() | F.col("_inner_elem").isNull(),
-            F.col("_inner_elem"),
-        ).otherwise(self._attach_enrichment_to_struct(F.col("_inner_elem"), leaf_name))
-        joined = joined.withColumn("_inner_elem", enriched_inner)
+        # Same struct type for cited and uncited elements (field null when uncited).
+        joined = joined.withColumn(
+            "_inner_elem", self._attach_enrichment_to_struct(F.col("_inner_elem"), leaf_name)
+        )
 
         outer_rebuilt = (
             joined.groupBy("entry_id", "_outer_idx", "_outer_elem")
@@ -521,17 +818,13 @@ class BoatFactDisambiguation(DeltaDataLayer, BoatFactCitationExtractor, BoatFact
             )
             .withColumn(
                 "_outer_elem",
-                F.when(
-                    F.col("_outer_elem").isNull(),
-                    F.col("_outer_elem"),
-                ).otherwise(
-                    F.col("_outer_elem").withField(
-                        inner_array_name,
-                        F.when(
-                            F.size(F.col("_inner_sorted")) == 0,
-                            F.col(f"_outer_elem.{inner_array_name}"),
-                        ).otherwise(F.expr("transform(_inner_sorted, x -> x.e)")),
-                    )
+                # withField on a null outer element stays null. An empty inner
+                # list stays empty and a null one null, typed as the rebuilt list.
+                F.col("_outer_elem").withField(
+                    inner_array_name,
+                    F.when(
+                        F.col(f"_outer_elem.{inner_array_name}").isNull(), F.lit(None)
+                    ).otherwise(F.expr("transform(_inner_sorted, x -> x.e)")),
                 ),
             )
             .drop("_inner_sorted")
@@ -554,10 +847,9 @@ class BoatFactDisambiguation(DeltaDataLayer, BoatFactCitationExtractor, BoatFact
             )
             .withColumn(
                 array_col,
-                F.when(
-                    F.size(F.col("_outer_sorted")) == 0,
-                    F.lit(None).cast(array_type),
-                ).otherwise(F.expr("transform(_outer_sorted, x -> x.e)")),
+                F.when(F.size(F.col("_outer_sorted")) == 0, F.lit(None)).otherwise(
+                    F.expr("transform(_outer_sorted, x -> x.e)")
+                ),
             )
             .select("entry_id", array_col)
         )

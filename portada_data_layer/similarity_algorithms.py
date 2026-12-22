@@ -1,7 +1,26 @@
+"""
+Similarity algorithms used by the PortADa entity linker (Splink).
+
+Each registered ``SimilarityAlgorithm`` subclass compares two string columns
+and produces Splink comparison levels. String metrics return a score in
+``[0, 1]`` (1 = identical). Embedding models compare cosine similarity of
+vectors.
+
+Families:
+- Edit / token similarity: Levenshtein, Jaro-Winkler, weighted mix, character n-grams,
+  word coverage of the voice by the citation (TokenCoverage).
+- Morphology: RootLevenshtein (truncate suffix, then Levenshtein).
+- Phonetics: Soundex, Double Metaphone (spelling that sounds alike).
+- Semantics: SentenceModel, SentenceTransformer, FastText, ByT5 (meaning, not spelling).
+"""
+
+import fcntl
 import os
 import re
+import tempfile
 import unicodedata
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from typing import Dict, Any, Tuple, Optional, Iterator, Union, List, Literal
 import pandas as pd
 import numpy as np
@@ -155,6 +174,50 @@ def _ngram_jaccard(a: Optional[str], b: Optional[str], n: int) -> float:
     return intersection / union if union else 0.0
 
 
+DEFAULT_TOKEN_STOPWORDS = ("de", "del", "la", "las", "el", "los", "y", "e")
+
+
+def _text_tokens(text: Optional[str], stopwords: frozenset = frozenset()) -> List[str]:
+    """Lower-case, accent-free word tokens; stopwords dropped unless nothing else is left."""
+    text = _normalize_text_value(text)
+    if text is None:
+        return []
+    text = unicodedata.normalize("NFKD", text.lower())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    tokens = re.findall(r"[^\W_]+", text)
+    content = [t for t in tokens if t not in stopwords]
+    return content or tokens
+
+
+def _token_coverage(
+    citation: Optional[str],
+    voice: Optional[str],
+    min_token_similarity: float = 0.8,
+    stopwords: frozenset = frozenset(DEFAULT_TOKEN_STOPWORDS),
+) -> float:
+    """Share of the voice's words found in the citation (asymmetric).
+
+    Each voice word takes its best Levenshtein ratio against the citation
+    words; ratios below ``min_token_similarity`` count as 0. The score is the
+    mean over the voice words, so extra citation words (``goleta joven`` vs
+    ``goleta``) cost nothing while missing voice words (``goleta`` vs
+    ``bergantin goleta``) do.
+    """
+    voice_tokens = _text_tokens(voice, stopwords)
+    citation_tokens = _text_tokens(citation, stopwords)
+    if not voice_tokens or not citation_tokens:
+        return 0.0
+    total = 0.0
+    for voice_token in voice_tokens:
+        best = max(
+            1.0 if voice_token == citation_token else _levenshtein_ratio(voice_token, citation_token)
+            for citation_token in citation_tokens
+        )
+        if best >= min_token_similarity:
+            total += best
+    return total / len(voice_tokens)
+
+
 def _dmetaphone_codes(text: Optional[str]) -> tuple[str, str]:
     text = _normalize_text_value(text)
     if text is None:
@@ -191,6 +254,87 @@ def _enrich_with_distinct_expression(
     unique_texts_df = df.select(F.col(text_col)).distinct()
     unique_with_derived = unique_texts_df.withColumn(derived_col, expr)
     return df.alias("a").join(unique_with_derived.alias("b"), on=text_col, how="left").select("a.*", f"b.{derived_col}")
+
+
+_BYT5_CUDA_LOCK_PATH = os.path.join(tempfile.gettempdir(), "portada_byt5_cuda.lock")
+
+
+@contextmanager
+def _exclusive_cuda_lock(enabled: bool):
+    """Serialize CUDA model load/inference across Spark Python workers."""
+    if not enabled:
+        yield
+        return
+    fd = os.open(_BYT5_CUDA_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    if name == "OutOfMemoryError":
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def _byt5_embed_chunk(
+    texts: List[str],
+    tokenizer,
+    model,
+    device: str,
+    max_length: int,
+) -> List[List[float]]:
+    """Encode one mini-batch of strings into L2-normalized ByT5 vectors."""
+    inputs = tokenizer(
+        texts,
+        return_tensors="pt",
+        padding=True,
+        truncation=True,
+        max_length=max_length,
+    )
+    inputs = {k: v.to(device) for k, v in inputs.items()}
+    with torch.no_grad():
+        out = model(**inputs)
+    mask = inputs["attention_mask"].unsqueeze(-1).expand(out.last_hidden_state.size()).float()
+    vecs = (out.last_hidden_state.float() * mask).sum(1) / mask.sum(1).clamp(min=1e-9)
+    vecs = vecs.cpu().numpy()
+    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+    vecs = vecs / np.maximum(norms, 1e-10)
+    return vecs.tolist()
+
+
+def _byt5_embed_texts(
+    texts: List[str],
+    tokenizer,
+    model,
+    device: str,
+    batch_size: int,
+    max_length: int,
+) -> List[List[float]]:
+    """Encode texts in GPU-safe mini-batches, shrinking the batch on CUDA OOM."""
+    if not texts:
+        return []
+    embeddings: List[List[float]] = []
+    current_bs = max(1, int(batch_size))
+    i = 0
+    while i < len(texts):
+        chunk = texts[i : i + current_bs]
+        try:
+            embeddings.extend(
+                _byt5_embed_chunk(chunk, tokenizer, model, device, max_length)
+            )
+            i += current_bs
+        except Exception as exc:
+            if device != "cuda" or current_bs == 1 or not _is_cuda_oom(exc):
+                raise
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            current_bs = max(1, current_bs // 2)
+    return embeddings
 
 
 def _normalize_spark_identifier(name: str) -> str:
@@ -287,6 +431,18 @@ class LinkerPreprocessCache:
             return new_rows
         return existing.unionByName(new_rows, allowMissingColumns=True).dropDuplicates([self.output_name])
 
+    @staticmethod
+    def _materialize(df: DataFrame) -> DataFrame:
+        """Compute the cache once and truncate its lineage.
+
+        Without this the cache stays lazy: every prediction batch recomputes the
+        embeddings and nests the previous plan (left_anti + union), so the plan
+        grows per batch until Spark's driver heap is exhausted while analysing it.
+        """
+        if df.sparkSession.sparkContext.getCheckpointDir():
+            return df.checkpoint(eager=True)
+        return df.localCheckpoint(eager=True)
+
     def ensure_side_cached(
         self,
         df_raw: DataFrame,
@@ -300,6 +456,9 @@ class LinkerPreprocessCache:
             return
         unique = SimilarityAlgorithm.force_unique(df_raw, field_col)
         base = self._to_linker_base(unique, field_col, self.output_name, source_dataset)
+        # Null keys never match a join: they would be "missing" on every batch and
+        # the lookup gives them null features anyway, so they are not cached.
+        base = base.filter(F.col(self.output_name).isNotNull())
         cache = self._features_for_side(side)
         if cache is None:
             missing = base
@@ -325,7 +484,9 @@ class LinkerPreprocessCache:
         new_cache_rows = computed.select(self.output_name, *derived_cols).dropDuplicates(
             [self.output_name]
         )
-        self._set_features_for_side(side, self._merge_feature_cache(cache, new_cache_rows))
+        self._set_features_for_side(
+            side, self._materialize(self._merge_feature_cache(cache, new_cache_rows))
+        )
 
     def lookup_linker_rows(
         self,
@@ -346,6 +507,15 @@ class LinkerPreprocessCache:
 
 
 class SimilarityAlgorithm(ABC):
+    """
+    Base class for Splink comparison metrics.
+
+    ``col_a`` / ``col_b`` are source columns on the two datasets. They are
+    renamed to the shared ``output_name`` so both sides can be compared.
+    ``thresholds`` are score cut-offs turned into Splink levels
+    (``score >= threshold``).
+    """
+
     UNIQUE_ID_COLUMN_NAME = "unique_id"
     SOURCE_DATASET_COLUMN_NAME = "source_dataset"
     def __init__(self, col_a: str, col_b: str, output_name: str, thresholds: list, **nargs):
@@ -397,6 +567,15 @@ class SimilarityAlgorithm(ABC):
 
 @registry_to_portada_similarity_algorithms
 class LevenshteinJaroWinAlgorithm(SimilarityAlgorithm):
+    """
+    Weighted mix of Levenshtein similarity and Jaro-Winkler.
+
+    Measures: orthographic closeness, blending edit distance with
+    prefix-aware Jaro-Winkler. Default weights: 0.4 Levenshtein + 0.6 Jaro.
+    Score in [0, 1]. Useful when both insertions/deletions and shared
+    prefixes (names, toponyms) matter.
+    """
+
     def __init__(
         self,
         col_a: str,
@@ -460,6 +639,16 @@ class LevenshteinJaroWinAlgorithm(SimilarityAlgorithm):
 
 @registry_to_portada_similarity_algorithms
 class LevenshteinAlgorithm(SimilarityAlgorithm):
+    """
+    Normalized Levenshtein similarity.
+
+    Measures: how many single-character insertions, deletions or substitutions
+    are needed to turn string A into string B, then
+    ``1 - distance / max(len(A), len(B))``.
+    Score in [0, 1]. Sensitive to OCR noise and typos; does not know about
+    pronunciation or meaning.
+    """
+
     def get_splink_configuration(self) -> List[Any]:
         r =[{
                 "sql_condition": (
@@ -473,6 +662,15 @@ class LevenshteinAlgorithm(SimilarityAlgorithm):
 
 @registry_to_portada_similarity_algorithms
 class RootLevenshteinAlgorithm(SimilarityAlgorithm):
+    """
+    Levenshtein similarity on truncated word roots.
+
+    Measures: the same edit similarity as ``LevenshteinAlgorithm``, but after
+    dropping up to ``max_suffix_length`` trailing characters while keeping at
+    least ``min_root_length``. Helps when inflected endings (gender, number)
+    should not count as a full mismatch.
+    """
+
     def __init__(
         self,
         col_a: str,
@@ -522,6 +720,15 @@ class RootLevenshteinAlgorithm(SimilarityAlgorithm):
 
 @registry_to_portada_similarity_algorithms
 class JaroWinklerAlgorithm(SimilarityAlgorithm):
+    """
+    Jaro-Winkler string similarity.
+
+    Measures: character overlap and transpositions (Jaro), with extra weight
+    for a shared prefix (Winkler). Score in [0, 1]. Strong on short names
+    and on strings that share a common beginning (e.g. ``Barcelona`` /
+    ``Barcelon``).
+    """
+
     def get_splink_configuration(self) -> List[Any]:
         # Splink Spark jar registers "jaro_winkler", not "jaro_winkler_similarity".
         r = [{"sql_condition": f"jaro_winkler({self.output_name}_l, {self.output_name}_r) >= {thr}",
@@ -531,6 +738,15 @@ class JaroWinklerAlgorithm(SimilarityAlgorithm):
 
 @registry_to_portada_similarity_algorithms
 class SoundexAlgorithm(SimilarityAlgorithm):
+    """
+    Phonetic similarity via Soundex codes.
+
+    Measures: whether two strings *sound* alike under classic Soundex
+    (English-oriented: keep first letter, encode consonants, drop vowels).
+    The comparison then applies Levenshtein on the Soundex codes.
+    Useful for surname variants; weaker on non-English orthography.
+    """
+
     def __init__(self, col_a: str, col_b: str, output_name: str, thresholds: list, **nargs):
         super().__init__(col_a, col_b, output_name, thresholds, **nargs)
         self.output_derived_col = f"{output_name}_soundex"
@@ -562,6 +778,15 @@ class SoundexAlgorithm(SimilarityAlgorithm):
 
 @registry_to_portada_similarity_algorithms
 class PhoneticDmAlgorithm(SimilarityAlgorithm):
+    """
+    Phonetic similarity via Double Metaphone.
+
+    Measures: pronunciation using primary and secondary Double Metaphone
+    codes (better than Soundex for non-English names). An exact or
+    cross match of codes scores as a dedicated Splink level; otherwise
+    the best Levenshtein ratio among the code pairs is used.
+    """
+
     def __init__(self, col_a: str, col_b: str, output_name: str, thresholds: list, **nargs):
         super().__init__(col_a, col_b, output_name, thresholds, **nargs)
         self.output_derived_col_p = f"{output_name}_dm_p"
@@ -628,6 +853,16 @@ class PhoneticDmAlgorithm(SimilarityAlgorithm):
 
 @registry_to_portada_similarity_algorithms
 class NgramAlgorithm(SimilarityAlgorithm):
+    """
+    Character n-gram Jaccard similarity.
+
+    Measures: overlap of sliding character n-grams (default ``n=2``, bigrams),
+    padded so word boundaries also contribute. Jaccard is
+    ``|intersection| / |union|`` of the two n-gram sets. Score in [0, 1].
+    Robust to small OCR errors. This is character-level, so word
+    reordering is not treated as a match.
+    """
+
     def __init__(self, col_a: str, col_b: str, output_name: str, thresholds: list, n: int = 2, **nargs):
         super().__init__(col_a, col_b, output_name, thresholds, **nargs)
         self.n = n
@@ -656,7 +891,104 @@ class NgramAlgorithm(SimilarityAlgorithm):
         ]
 
 
+@registry_to_portada_similarity_algorithms
+class TokenCoverageAlgorithm(SimilarityAlgorithm):
+    """
+    Word coverage of the voice by the citation.
+
+    Measures: the share of the voice's words that appear in the citation,
+    word by word with a fuzzy match (Levenshtein ratio of at least
+    ``min_token_similarity``, to absorb OCR errors). Score in [0, 1].
+    Asymmetric on purpose: extra words in the citation (qualifiers such as
+    ``goleta joven``) do not lower the score, while voice words missing from
+    the citation do (``goleta`` vs ``bergantin goleta`` scores 0.5).
+    Words in ``stopwords`` are ignored unless a text has nothing else.
+
+    Compares a derived column ``{output_name}_tokens`` (the text as
+    lower-case, accent-free words joined by spaces), so it is a Splink
+    comparison of its own, independent of the order of the other algorithms
+    on ``output_name``.
+
+    Assumes the citation is the left (``_l``) side and the voice the right
+    (``_r``) side of the Splink comparison, as in ``PortadaLinkerWithSplink``.
+    """
+
+    def __init__(
+        self,
+        col_a: str,
+        col_b: str,
+        output_name: str,
+        thresholds: list,
+        min_token_similarity: float = 0.8,
+        stopwords: Optional[List[str]] = None,
+        **nargs,
+    ):
+        super().__init__(col_a, col_b, output_name, thresholds, **nargs)
+        if not 0.0 < float(min_token_similarity) <= 1.0:
+            raise ValueError("min_token_similarity must be in (0, 1]")
+        self.min_token_similarity = float(min_token_similarity)
+        self.stopwords = frozenset(
+            DEFAULT_TOKEN_STOPWORDS if stopwords is None else (w.lower() for w in stopwords)
+        )
+        self.udf_name = f"token_coverage_{_normalize_spark_identifier(output_name)}"
+        self.output_derived_col = f"{output_name}_tokens"
+
+    def score(self, citation: Optional[str], voice: Optional[str]) -> float:
+        return _token_coverage(citation, voice, self.min_token_similarity, self.stopwords)
+
+    def pre_process_data(self, df_a: DataFrame, df_b: Optional[DataFrame] = None) -> Tuple[DataFrame, Optional[DataFrame]]:
+        df_a, df_b = super().pre_process_data(df_a, df_b)
+        spark = df_a.sparkSession
+        min_token_similarity = self.min_token_similarity
+        stopwords = self.stopwords
+
+        @pandas_udf("double")
+        def token_coverage_udf(citations: pd.Series, voices: pd.Series) -> pd.Series:
+            return pd.Series(
+                [
+                    _token_coverage(c, v, min_token_similarity, stopwords)
+                    for c, v in zip(citations.tolist(), voices.tolist())
+                ]
+            )
+
+        @pandas_udf("string")
+        def tokens_udf(texts: pd.Series) -> pd.Series:
+            return pd.Series(
+                [" ".join(_text_tokens(t)) or None for t in texts.tolist()]
+            )
+
+        spark.udf.register(self.udf_name, token_coverage_udf)
+        tokens_expr = tokens_udf(F.col(self.output_name))
+        df_a = _enrich_with_distinct_expression(
+            df_a, self.output_name, self.output_derived_col, tokens_expr
+        )
+        if df_b is not None:
+            df_b = _enrich_with_distinct_expression(
+                df_b, self.output_name, self.output_derived_col, tokens_expr
+            )
+        return df_a, df_b
+
+    def get_splink_configuration(self) -> List[Any]:
+        col = self.output_derived_col
+        return [
+            {
+                "sql_condition": f"{self.udf_name}({col}_l, {col}_r) >= {thr}",
+                "label_for_charts": f"Token coverage >= {thr}",
+            }
+            for thr in self.thresholds
+        ]
+
+
 class AbstractEmbeddingModelAlgorithm(SimilarityAlgorithm):
+    """
+    Base class for neural / embedding similarity.
+
+    Each string is encoded into a dense vector; the pair is scored with
+    cosine similarity. Unlike edit or phonetic metrics, this can match
+    strings that *mean* the same thing even if spelling differs.
+    Subclasses differ only in the embedding model they load.
+    """
+
     def __init__(self, col_a: str, col_b: str, output_name: str, thresholds: list, model_name: str, **nargs):
         super().__init__(col_a, col_b, output_name, thresholds, **nargs)
         self.model_name = model_name
@@ -699,6 +1031,14 @@ class AbstractEmbeddingModelAlgorithm(SimilarityAlgorithm):
 
 @registry_to_portada_similarity_algorithms
 class SentenceModelAlgorithm(AbstractEmbeddingModelAlgorithm):
+    """
+    Semantic similarity with a text2vec SentenceModel.
+
+    Measures: cosine similarity of multilingual sentence embeddings
+    (default ``shibing624/text2vec-base-multilingual``). Captures meaning
+    of short texts (names, places, snippets), not character edits.
+    """
+
     def __init__(self, col_a: str, col_b: str, output_name: str, thresholds: list, model_name = "shibing624/text2vec-base-multilingual", **nargs):
         super().__init__(col_a=col_a, col_b=col_b, output_name=output_name, thresholds=thresholds,  model_name= model_name, **nargs)
         # Vector column names during preprocessing
@@ -747,6 +1087,14 @@ class SentenceModelAlgorithm(AbstractEmbeddingModelAlgorithm):
 
 @registry_to_portada_similarity_algorithms
 class FastTextAlgorithm(AbstractEmbeddingModelAlgorithm):
+    """
+    Semantic similarity with a FastText model.
+
+    Measures: cosine similarity of FastText sentence vectors loaded from
+    ``model_path``. Subword n-grams make it resilient to rare words and
+    light spelling variation while still encoding meaning.
+    """
+
     def __init__(
         self,
         col_a: str,
@@ -806,6 +1154,14 @@ class FastTextAlgorithm(AbstractEmbeddingModelAlgorithm):
 
 @registry_to_portada_similarity_algorithms
 class SentenceTransformerAlgorithm(AbstractEmbeddingModelAlgorithm):
+    """
+    Semantic similarity with a SentenceTransformer model.
+
+    Measures: cosine similarity of dense embeddings
+    (default ``paraphrase-multilingual-mpnet-base-v2``). Strong paraphrase
+    and multilingual matching; heavier than character metrics.
+    """
+
     def __init__(self, col_a: str, col_b: str, output_name: str, thresholds: list, model_name="paraphrase-multilingual-mpnet-base-v2", **nargs):
         super().__init__(col_a=col_a, col_b=col_b, output_name=output_name, thresholds=thresholds,  model_name=model_name, **nargs)
         # Vector column names during preprocessing
@@ -853,8 +1209,32 @@ class SentenceTransformerAlgorithm(AbstractEmbeddingModelAlgorithm):
 
 @registry_to_portada_similarity_algorithms
 class ByT5Algorithm(AbstractEmbeddingModelAlgorithm):
-    def __init__(self, col_a: str, col_b: str, output_name: str, thresholds: list, model_name: str ="google/byt5-small", **nargs):
+    """
+    Semantic similarity with a ByT5 encoder.
+
+    Measures: cosine similarity of L2-normalized, attention-masked mean
+    pooled ByT5 hidden states (default ``google/byt5-small``). Byte-level
+    tokenization is robust to noisy OCR text and unseen characters.
+    """
+
+    def __init__(
+        self,
+        col_a: str,
+        col_b: str,
+        output_name: str,
+        thresholds: list,
+        model_name: str = "google/byt5-small",
+        batch_size: int = 16,
+        max_length: int = 128,
+        **nargs,
+    ):
         super().__init__(col_a, col_b, output_name, thresholds=thresholds, model_name=model_name, **nargs)
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        if max_length < 1:
+            raise ValueError("max_length must be >= 1")
+        self.batch_size = int(batch_size)
+        self.max_length = int(max_length)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         # Vector column names during preprocessing
         mn = AbstractEmbeddingModelAlgorithm.normalize_spark_name(model_name)
@@ -863,36 +1243,36 @@ class ByT5Algorithm(AbstractEmbeddingModelAlgorithm):
     def _compute_embeddings_distributed(self, df: DataFrame, text_col: str, vector_col: str) -> DataFrame:
         # Extract configuration to local variables to serialize only what is necessary
         model_name = self.model_name
-        device = self.device
+        batch_size = self.batch_size
+        max_length = self.max_length
 
         @pandas_udf("array<double>")
         def get_byt5_embeddings_udf(iterator: Iterator[pd.Series]) -> Iterator[pd.Series]:
-            # 1. We load the model once per partition
+            # Resolve device in the worker: Spark UDFs may not inherit driver CUDA state.
+            device = "cuda" if torch.cuda.is_available() else "cpu"
             from transformers import AutoTokenizer, T5EncoderModel
-            tokenizer = AutoTokenizer.from_pretrained(model_name)
-            model = T5EncoderModel.from_pretrained(model_name).to(device)
-            model.eval()
 
-            # 2. Processing with the encapsulated encoding function
-            for text_batch in iterator:
-                texts = text_batch.fillna("").tolist()
-
-                # Let's encapsulate the inference logic right here
-                inputs = tokenizer(texts, return_tensors="pt", padding=True, truncation=True)
-                inputs = {k: v.to(device) for k, v in inputs.items()}
-
-                with torch.no_grad():
-                    out = model(**inputs)
-
-                mask = inputs["attention_mask"].unsqueeze(-1).expand(out.last_hidden_state.size()).float()
-                vecs = (out.last_hidden_state.float() * mask).sum(1) / mask.sum(1).clamp(min=1e-9)
-
-                #vecs = outputs.last_hidden_state.mean(dim=1).cpu().numpy()
-                vecs = vecs.cpu().numpy()
-                norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-                vecs = vecs / np.maximum(norms, 1e-10)
-
-                yield pd.Series(vecs.tolist())
+            # Only one Spark worker may keep ByT5 on the GPU at a time.
+            with _exclusive_cuda_lock(device == "cuda"):
+                tokenizer = AutoTokenizer.from_pretrained(model_name)
+                model = T5EncoderModel.from_pretrained(model_name).to(device)
+                model.eval()
+                try:
+                    for text_batch in iterator:
+                        texts = text_batch.fillna("").tolist()
+                        vecs = _byt5_embed_texts(
+                            texts,
+                            tokenizer,
+                            model,
+                            device,
+                            batch_size,
+                            max_length,
+                        )
+                        yield pd.Series(vecs)
+                finally:
+                    del model
+                    if device == "cuda" and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
         # We apply the unique JOIN logic
         unique_texts_df = df.select(F.col(text_col)).distinct()
